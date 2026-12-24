@@ -1013,11 +1013,8 @@ pub fn official_relay_url() -> Option<String> {
 
 pub fn normalize_relay_base_url(raw: &str) -> Result<String, String> {
   let candidate = raw.trim();
-  let effective = if candidate.is_empty() {
-    OFFICIAL_RELAY_URL.trim()
-  } else {
-    candidate
-  };
+  // no-ads fork: no official relay fallback; user must fill own Worker
+  let effective = candidate;
   if effective.is_empty() {
     return Err("请先填写 Cloudflare Worker 中转地址（https://...）".to_string());
   }

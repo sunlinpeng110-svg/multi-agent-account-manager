@@ -555,6 +555,35 @@ fn manifest_to_update_result(
 }
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
+  // Modified 2026-12-24 (Apache-2.0): self-built no-ads fork never checks
+  // official update sources, so an official package cannot overwrite it.
+  // Updates are installed manually from our own fork builds.
+  let current_version = app.package_info().version.to_string();
+  return Ok(UpdateCheckResult {
+    current_version: current_version.clone(),
+    latest_version: current_version,
+    has_update: false,
+    release_notes: "自建无广告版：已关闭官方自动更新，请手动安装我们自己的构建。".to_string(),
+    pub_date: None,
+    download_url: None,
+    sha256: None,
+    filename: None,
+    size: None,
+    release_page_url: String::new(),
+    min_supported_version: None,
+    min_version_enforce_at_ms: None,
+    min_version_notice: None,
+    force_update_required: false,
+    grace_update_required: false,
+    hot_update_available: false,
+    hot_update_version: None,
+    hot_update_notes: None,
+    hot_update_changed_files: 0,
+    hot_update_total_files: 0,
+    hot_update_changed_bytes: 0,
+    active_hot_version: None,
+  });
+  #[allow(unreachable_code)]
   let current_version = app.package_info().version.to_string();
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
@@ -1174,6 +1203,10 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
   let parsed = Url::parse(raw_url.trim()).map_err(|_| "无效的链接地址".to_string())?;
   if !matches!(parsed.scheme(), "https" | "http") {
     return Err("仅支持打开 HTTP/HTTPS 链接".to_string());
+  }
+  // no-ads fork: reject embedded credentials (host-spoofing links)
+  if !parsed.username().is_empty() || parsed.password().is_some() {
+    return Err("链接不能包含内嵌账号密码".to_string());
   }
 
   #[cfg(desktop)]

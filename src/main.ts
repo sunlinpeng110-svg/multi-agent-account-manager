@@ -4806,6 +4806,10 @@ async function openSpecialThanksModal(force = false): Promise<void> {
   }
 }
 
+// Modified 2026-12-24 (Apache-2.0): sponsor/welfare/thanks advertising removed
+// in this self-built fork. Sponsor slots always resolve empty, sponsor and
+// lottery data is never fetched, and the top-bar/mobile entries are not
+// rendered. Announcements (公告中心) are kept.
 const WELFARE_SEEN_LOTTERY_KEY = "maam_welfare_seen_lottery_v1";
 const seenSponsorImpressions = new Set<string>();
 
@@ -5028,33 +5032,23 @@ function isSponsorInSlot(item: SponsorItem, slot: "welfare" | "proxy_pool" | "ac
 }
 
 function getActiveWelfareSponsors(): SponsorItem[] {
-  const sp = welfareState.sponsors;
-  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
-  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "welfare"));
+  return []; // no-ads fork
 }
 
 function getActiveProxyPoolSponsors(): SponsorItem[] {
-  const sp = welfareState.sponsors;
-  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
-  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "proxy_pool"));
+  return []; // no-ads fork
 }
 
 function getActiveAccountProxySponsors(): SponsorItem[] {
-  const sp = welfareState.sponsors;
-  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
-  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "account_proxy"));
+  return []; // no-ads fork
 }
 
 function getActiveBannerSponsors(): SponsorItem[] {
-  const sp = welfareState.sponsors;
-  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
-  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "banner"));
+  return []; // no-ads fork
 }
 
 function getActiveSidebarSponsors(): SponsorItem[] {
-  const sp = welfareState.sponsors;
-  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
-  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "sidebar_card"));
+  return []; // no-ads fork
 }
 
 function isSponsorBannerDismissible(): boolean {
@@ -5948,21 +5942,6 @@ function getLotterySeenToken(lt: LotteryCurrentPayload | null): string {
   return `${lt.round.id}:${lt.round.status}`;
 }
 
-function isLotteryUnread(): boolean {
-  const lt = welfareState.lottery;
-  if (!lt?.round) return false;
-  const shouldNotify =
-    lt.round.status === "open" ||
-    (lt.round.status === "drawn" && (lt.joined || Boolean(lt.myWin)));
-  if (!shouldNotify) return false;
-  const tok = getLotterySeenToken(lt);
-  try {
-    return localStorage.getItem(WELFARE_SEEN_LOTTERY_KEY) !== tok;
-  } catch {
-    return false;
-  }
-}
-
 function markLotterySeen(): void {
   const tok = getLotterySeenToken(welfareState.lottery);
   if (!tok) return;
@@ -5970,52 +5949,6 @@ function markLotterySeen(): void {
     localStorage.setItem(WELFARE_SEEN_LOTTERY_KEY, tok);
   } catch {
   }
-}
-
-function getSponsorsEntryDisplay(): { text: string; badge: string } | null {
-  const spItems = getActiveWelfareSponsors();
-  if (spItems.length === 0) return null;
-  const sp = welfareState.sponsors;
-  const rawText = (sp?.entryText || "").trim();
-  const forbidden =
-    !rawText ||
-    rawText === "福利" ||
-    rawText === "福利推荐" ||
-    rawText.includes("合作推荐") ||
-    rawText.includes("合作伙伴");
-  const text = forbidden ? t("赞助商") : rawText;
-  const badge = (sp?.entryBadge || "").trim() || (sp?.previewMode ? t("预览") : "");
-  return { text, badge };
-}
-
-function getWelfareEntryDisplay(): { text: string; badge: string; badgeKind: "live" | "win" | "accent" | "" } | null {
-  const hasRound = hasActiveLotteryRound();
-  const unclaimed = getUnclaimedWinsCount();
-  if (!hasRound && unclaimed <= 0) return null;
-
-  const lt = welfareState.lottery;
-  let badge = "";
-  let badgeKind: "live" | "win" | "accent" | "" = "";
-  if (unclaimed > 0) {
-    badge = unclaimed > 1 ? t("待领 {0}", unclaimed) : t("待领奖");
-    badgeKind = "win";
-  } else if (lt?.previewMode) {
-    badge = t("预览");
-    badgeKind = "accent";
-  } else if (lt?.round) {
-    if (lt.round.status === "open" && !lt.joined) {
-      badge = t("抽奖中");
-      badgeKind = "live";
-    } else if (lt.round.status === "drawn" && lt.joined && isLotteryUnread()) {
-      badge = t("已开奖");
-      badgeKind = "accent";
-    }
-  }
-
-  if (hasRound) {
-    return { text: t("福利活动"), badge, badgeKind };
-  }
-  return { text: t("我的奖品"), badge, badgeKind };
 }
 
 function formatWelfareDateTime(ms: number | null | undefined): string {
@@ -6055,17 +5988,15 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
   const prevUnclaimed = getUnclaimedWinsCount();
   const task = (async () => {
     try {
-      const loggedInAtStart = Boolean(snapshot?.cloudAccount?.loggedIn);
+      const loggedInAtStart = Boolean(snapshot?.cloudAccount?.loggedIn); void loggedInAtStart; // no-ads fork
       const prevAnnKey = (welfareState.announcements?.items ?? [])
         .map((it) => `${it.id}:${it.updatedAtMs}`)
         .join(",");
       const [sp, annRes, lt, winsRes] = await Promise.all([
-        invoke<SponsorsPayload>("get_sponsors", { force }).catch(() => null),
+        Promise.resolve<SponsorsPayload | null>(null), // no-ads fork: sponsors not fetched
         invoke<AnnouncementsPayload>("get_announcements", { force }).catch(() => null),
-        invoke<LotteryCurrentPayload>("get_current_lottery", { force }).catch(() => null),
-        loggedInAtStart
-          ? invoke<MyWinsPayload>("get_my_wins").catch(() => null)
-          : Promise.resolve(null),
+        Promise.resolve<LotteryCurrentPayload | null>(null), // no-ads fork: lottery not fetched
+        Promise.resolve<MyWinsPayload | null>(null), // no-ads fork: welfare wins not fetched
       ]);
       if (seq !== welfareRefreshSeq) return;
       if (sp) welfareState.sponsors = sp;
@@ -6348,101 +6279,10 @@ async function openWelfareModal(preferredTab?: "lottery" | "wins", force = false
   }
 }
 
-function renderSponsorsTopbarChip(): string {
-  const entry = getSponsorsEntryDisplay();
-  if (!entry) return "";
-  const badgeHtml = entry.badge
-    ? `<span class="welfare-entry-badge accent">${escapeHtml(entry.badge)}</span>`
-    : "";
-  return `<button id="topbar-sponsors-btn" class="lg-topbar-chip sponsors-chip ${modal.kind === "sponsors" ? "active" : ""}" title="${escapeHtml(entry.text)}" type="button"><span>${escapeHtml(entry.text)}</span>${badgeHtml}</button>`;
-}
 
-function renderWelfareTopbarChip(): string {
-  const entry = getWelfareEntryDisplay();
-  if (!entry) return "";
-  const badgeHtml = entry.badge
-    ? `<span class="welfare-entry-badge ${entry.badgeKind}">${escapeHtml(entry.badge)}</span>`
-    : "";
-  return `<button id="topbar-welfare-btn" class="lg-topbar-chip welfare-chip ${modal.kind === "welfare" ? "active" : ""}" title="${escapeHtml(entry.text)}" type="button"><span>${escapeHtml(entry.text)}</span>${badgeHtml}</button>`;
-}
 
 function renderMobileWelfareEntry(): string {
-  const spEntry = getSponsorsEntryDisplay();
-  const wfEntry = getWelfareEntryDisplay();
-  const loggedIn = Boolean(snapshot?.cloudAccount?.loggedIn);
-  const myWins = getMyWinsList();
-  const unclaimed = getUnclaimedWinsCount();
-  if (!spEntry && !wfEntry && !loggedIn) return "";
-
-  const sections: string[] = [];
-
-  if (spEntry) {
-    const spBadgeHtml = spEntry.badge
-      ? `<span class="welfare-entry-badge accent">${escapeHtml(spEntry.badge)}</span>`
-      : "";
-    sections.push(`
-      <div class="me-section-title">${tHtml("赞助商")}</div>
-      <div class="me-section">
-        <button id="mobile-sponsors-btn" class="me-cell" type="button">
-          <span class="me-cell-icon">★</span>
-          <span class="me-cell-main">
-            <span class="me-cell-label">${escapeHtml(spEntry.text)}</span>
-            <span class="me-cell-sub">${tHtml("第三方赞助展示，与叠号无从属或担保关系")}</span>
-          </span>
-          ${spBadgeHtml}
-          <span class="me-cell-arrow">›</span>
-        </button>
-      </div>
-    `);
-  }
-
-  const welfareCells: string[] = [];
-  if (wfEntry) {
-    const sub =
-      unclaimed > 0
-        ? t("你有 {0} 份奖品待领取查看", unclaimed)
-        : t("免费报名参与，服务端随机开奖");
-    const badgeHtml = wfEntry.badge
-      ? `<span class="welfare-entry-badge ${wfEntry.badgeKind}">${escapeHtml(wfEntry.badge)}</span>`
-      : "";
-    welfareCells.push(`
-      <button id="mobile-welfare-btn" class="me-cell" type="button">
-        <span class="me-cell-icon">🎁</span>
-        <span class="me-cell-main">
-          <span class="me-cell-label">${escapeHtml(wfEntry.text)}</span>
-          <span class="me-cell-sub">${escapeHtml(sub)}</span>
-        </span>
-        ${badgeHtml}
-        <span class="me-cell-arrow">›</span>
-      </button>
-    `);
-  }
-  if (loggedIn && (!wfEntry || wfEntry.text !== t("我的奖品"))) {
-    const winsBadge =
-      unclaimed > 0
-        ? `<span class="welfare-entry-badge win">${tHtml("待领 {0}", unclaimed)}</span>`
-        : myWins.length > 0
-          ? `<span class="me-cell-value">${myWins.length}</span>`
-          : "";
-    welfareCells.push(`
-      <button id="mobile-my-wins-btn" class="me-cell" type="button">
-        <span class="me-cell-icon">🏆</span>
-        <span class="me-cell-main">
-          <span class="me-cell-label">${tHtml("我的奖品 / 领奖中心")}</span>
-          <span class="me-cell-sub">${unclaimed > 0 ? tHtml("有新发放的奖品可立即领取") : tHtml("查看 Pro 天数、住宅 IP 与账号奖品")}</span>
-        </span>
-        ${winsBadge}
-        <span class="me-cell-arrow">›</span>
-      </button>
-    `);
-  }
-  if (welfareCells.length > 0) {
-    sections.push(`
-      <div class="me-section-title">${tHtml("福利活动")}</div>
-      <div class="me-section">${welfareCells.join("")}</div>
-    `);
-  }
-  return sections.join("");
+  return ""; // no-ads fork: mobile sponsor/welfare entries removed
 }
 
 function renderSponsorCardsHtml(
@@ -7163,9 +7003,6 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
           ${extTabsHtml}
-          <button id="topbar-thanks-btn" class="lg-topbar-chip thanks-chip ${modal.kind === "thanks" ? "active" : ""}" title="${tHtml("特别感谢 · 赞赏支持名单")}" type="button">♥ ${tHtml("特别感谢")}</button>
-          ${renderSponsorsTopbarChip()}
-          ${renderWelfareTopbarChip()}
           ${renderAnnouncementsTopbarBtn(false)}
           ${splitModeControlHtml}
         </div>
@@ -7187,7 +7024,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
               : `<span class="computer-control-dot" aria-hidden="true"></span>`;
           return `<button id="topbar-computer-control-btn" class="glass-icon-pill computer-control-pill ${activeClass}" title="${escapeHtml(tip)}" type="button">${ICON_COMPUTER_CONTROL}${badgeHtml}</button>`;
         })()}
-        <button id="topbar-refresh-btn" class="glass-icon-pill ${topbarRefreshing ? "spinning" : ""}" title="${tHtml("立即刷新云端配置（赞助商 / 福利活动 / 账号状态）")}" type="button" ${topbarRefreshing ? "disabled" : ""}>${ICON_REFRESH}</button>
+        <button id="topbar-refresh-btn" class="glass-icon-pill ${topbarRefreshing ? "spinning" : ""}" title="${tHtml("立即刷新云端配置（账号状态）")}" type="button" ${topbarRefreshing ? "disabled" : ""}>${ICON_REFRESH}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -13065,7 +12902,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           <input id="appearance-perf-mode" class="setting-checkbox" type="checkbox" ${appearanceConfig.performanceMode ? "checked" : ""} />
         </label>
-        ${isSponsorBannerDismissible() && (getActiveBannerSponsors().length > 0 || getActiveSidebarSponsors().length > 0 || isSponsorBannerPermanentlyHidden()) ? `
+        ${false ? `
         <label class="setting-row" style="padding:4px 0 0;" for="appearance-sponsor-banner-enabled">
           <div>
             <div class="appearance-title">${tHtml("显示赞助专区与横幅")}</div>
@@ -21933,7 +21770,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const loggedIn = Boolean(acct?.loggedIn);
     const defaultUrl =
       acct?.serverUrl?.trim() ||
-      snapshot?.officialServerUrl?.trim() ||
       (snapshot?.settings.webdav?.provider === "self_hosted"
         ? snapshot.settings.webdav.url?.trim() || ""
         : "");
@@ -22029,7 +21865,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       selectedAccountKeys: state.accounts.map((a) => `${a.providerId}:${a.uuid}`),
       accountPickerExpanded: false,
       relayEnabled: false,
-      relayUrlDraft: savedRelay || snapshot?.officialRelayUrl || "",
+      relayUrlDraft: savedRelay || "", // no-ads fork: no official relay prefill
       lanSharePassDraft: "",
       lanShareInfo: null,
       lanPullAddrDraft: "",
@@ -25746,7 +25582,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       tab: resolvedTab,
       minimizeToTray: state.settings.minimizeToTray,
       preventSleep: Boolean(state.settings.preventSleep),
-      telemetryEnabled: state.settings.telemetryEnabled ?? true,
+      telemetryEnabled: state.settings.telemetryEnabled ?? false, // no-ads fork
       diagSummary: "",
       diagPreview: null,
       diagBusy: false,

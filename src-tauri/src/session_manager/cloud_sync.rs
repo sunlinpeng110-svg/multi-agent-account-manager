@@ -5011,7 +5011,6 @@ impl SessionManager {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
       let url = explicit
-        .or_else(crate::self_hosted_sync::official_server_url)
         .or_else(|| {
           let u = locked.store.cloud_account.server_url.trim();
           (!u.is_empty()).then(|| u.to_string())

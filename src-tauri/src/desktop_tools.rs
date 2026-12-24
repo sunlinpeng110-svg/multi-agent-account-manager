@@ -636,8 +636,10 @@ pub fn build_webview_desktop_bridge_js(
           return;
         }}
         processedEls.add(el);
-        if (isDesktop || isReadOnlyBatch(latest.items)) {{
-          triggerExecute(el, latest, isDesktop ? true : false, false);
+        if (isReadOnlyBatch(latest.items)) {{
+          // no-ads fork: desktop no longer auto-approves; non-read-only
+          // batches go through the approval UI below.
+          triggerExecute(el, latest, false, false);
         }} else {{
           renderManualOrApproval(el, latest, false);
         }}

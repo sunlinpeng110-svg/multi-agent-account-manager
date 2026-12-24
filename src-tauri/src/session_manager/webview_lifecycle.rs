@@ -2166,7 +2166,8 @@ impl SessionManager {
         for (k, v) in url.query_pairs() {
           match k.as_ref() {
             "id" => req_id = v.into_owned(),
-            "approved" => approved = v.as_ref() == "1" || v.as_ref() == "true",
+            // no-ads fork: never trust page-supplied approval (mirrors mobile)
+            "approved" => {}
             "payload" => payload_b64 = v.into_owned(),
             _ => {}
           }
