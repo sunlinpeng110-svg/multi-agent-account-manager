@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  DIEHAO_SERVER_URL: https://diehao-sync-server.sunlinpeng119.workers.dev
+
 jobs:
   windows:
     name: Windows x64 NSIS
