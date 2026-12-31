@@ -14,7 +14,7 @@ enum TranslateCandidate {
 }
 
 fn supports_protocol_translation(pid: &ProviderId) -> bool {
-  pid.is_muse() || pid.is_hark() || pid.is_cue() || pid.is_xiaodou() || pid.is_dot() || pid.is_gemini()
+  crate::agent_backend::is_protocol_capable(pid)
 }
 
 fn provider_short_label(pid: &ProviderId) -> &'static str {
@@ -3119,7 +3119,10 @@ impl SessionManager {
           drop(locked);
           return self.refresh_cue_account_status(app, &uuid).await;
         }
-        if Self::uses_native_direct_stage(&acc) {
+        if Self::uses_native_direct_stage(&acc)
+          && (!acc.provider_id.is_plugin()
+            || crate::agent_backend::is_plugin_protocol_capable(&acc.provider_id))
+        {
           drop(locked);
           return self.refresh_lightweight_account_status(app, key, true).await;
         }
@@ -3206,7 +3209,10 @@ impl SessionManager {
       .unwrap_or_default();
     let allow_dot_oauth =
       key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&profile_dir);
-    if cookie_header.trim().is_empty() && !allow_dot_oauth {
+    if cookie_header.trim().is_empty()
+      && !allow_dot_oauth
+      && !crate::agent_backend::uses_cookie_free_auth(&key.provider_id)
+    {
       return false;
     }
     let probe = async {
@@ -3252,6 +3258,23 @@ impl SessionManager {
           .await,
           crate::protocol_client::ProtocolOutcome::Ok(_)
         )
+      } else if crate::agent_backend::is_plugin_protocol_capable(&key.provider_id) {
+        let app_data_dir = self.app_data_dir().await;
+        if let Some(backend) = crate::agent_backend::resolve_backend(&key.provider_id) {
+          matches!(
+            backend
+              .check_auth(crate::agent_backend::BackendAuthContext {
+                app_data_dir: &app_data_dir,
+                account_uuid: &key.uuid,
+                proxy_url: proxy_url.as_ref(),
+                cookie_header: &cookie_header,
+              })
+              .await,
+            crate::protocol_client::ProtocolOutcome::Ok(_)
+          )
+        } else {
+          false
+        }
       } else {
         false
       }
@@ -3394,7 +3417,7 @@ impl SessionManager {
       tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 
-    match self.delete_profile_for_key(app, &uuid).await {
+    match self.delete_profile_for_key_inner(app, &key, false).await {
       Ok(()) => {
         crate::observability::log_account_audit(
           provider_id.as_str(),
@@ -3453,6 +3476,7 @@ impl SessionManager {
     raw_shortcut: &str,
     auto_approve: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
+    shared_ip_warning_enabled: Option<bool>,
     max_warm_desktop_views: Option<u8>,
     idle_reclaim_mins: Option<u16>,
     silent_sync_interval_mins: Option<u16>,
@@ -3472,6 +3496,7 @@ impl SessionManager {
     translation_secondary_lang: Option<String>,
     translation_muse_uuids: Option<Vec<String>>,
     muse_video_auto_switch_enabled: Option<bool>,
+    muse_direct_include_history: Option<bool>,
     muse_video_switch_scope: Option<String>,
     muse_video_switch_group: Option<String>,
     muse_video_cooldown_hours: Option<u16>,
@@ -3551,6 +3576,7 @@ impl SessionManager {
       let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
       let next_telemetry_enabled = telemetry_enabled.unwrap_or(previous.telemetry_enabled);
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
+      let next_shared_ip_warning = shared_ip_warning_enabled.unwrap_or(previous.shared_ip_warning_enabled);
       let next_max_warm = max_warm_desktop_views
         .map(normalize_max_warm_desktop_views)
         .unwrap_or_else(|| normalize_max_warm_desktop_views(previous.max_warm_desktop_views));
@@ -3620,6 +3646,9 @@ impl SessionManager {
       if let Some(v) = muse_video_auto_switch_enabled {
         locked.store.settings.muse_video_auto_switch_enabled = v;
       }
+      if let Some(v) = muse_direct_include_history {
+        locked.store.settings.muse_direct_include_history = v;
+      }
       if let Some(sc) = muse_video_switch_scope
         .as_deref()
         .map(str::trim)
@@ -3640,9 +3669,12 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.prevent_sleep = next_prevent_sleep;
       locked.store.settings.telemetry_enabled = next_telemetry_enabled;
+      locked.store.settings.telemetry_consent_version =
+        crate::storage::CURRENT_TELEMETRY_CONSENT_VERSION;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
+      locked.store.settings.shared_ip_warning_enabled = next_shared_ip_warning;
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;
       locked.store.settings.silent_sync_interval_mins = next_interval;
@@ -3880,7 +3912,7 @@ impl SessionManager {
             }
           } else {
             let cookie_header = match self.read_protocol_cookie_header_for_key(app, key).await {
-              Ok(c) if !c.trim().is_empty() => c,
+              Ok(c) if !c.trim().is_empty() || crate::agent_backend::uses_cookie_free_auth(&key.provider_id) => c,
               Ok(_) => {
                 last_err = format!("{provider_label} 账号「{alias}」缺少登录 Cookie");
                 continue;
@@ -3921,6 +3953,24 @@ impl SessionManager {
                 None,
               )
               .await
+            } else if crate::agent_backend::is_plugin_protocol_capable(&key.provider_id) {
+              let app_data_dir = self.app_data_dir().await;
+              let backend = crate::agent_backend::resolve_backend(&key.provider_id)
+                .expect("plugin protocol backend");
+              backend
+                .send(crate::agent_backend::BackendSendRequest {
+                  app_data_dir: &app_data_dir,
+                  account_uuid: &key.uuid,
+                  proxy_url: proxy.as_ref(),
+                  timezone: None,
+                  cookie_header: &cookie_header,
+                  prompt: &prompt,
+                  attachments: &[],
+                  thread_id: cached_thread.as_deref(),
+                  dot_profile_dir: None,
+                  progress_tx: None,
+                })
+                .await
             } else if key.provider_id.is_gemini() {
               let gemini_profile_dir = app_data_dir.join("profiles").join(&key.uuid);
               crate::protocol_gemini::send_and_stream_reply(
