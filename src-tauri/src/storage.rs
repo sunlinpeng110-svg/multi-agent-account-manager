@@ -111,6 +111,8 @@ pub struct WebDavConfig {
   #[serde(default)]
   pub last_remote_exported_at_ms: u64,
   #[serde(default)]
+  pub last_remote_revision: u64,
+  #[serde(default)]
   pub last_sync_status: String,
 }
 
@@ -161,6 +163,7 @@ impl Default for WebDavConfig {
       sync_passphrase: String::new(),
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
+      last_remote_revision: 0,
       last_sync_status: String::new(),
     }
   }
@@ -758,6 +761,8 @@ pub struct BatchImportAccountsResult {
   pub results: Vec<BatchImportAccountItemResult>,
 }
 
+pub const CURRENT_TELEMETRY_CONSENT_VERSION: u8 = 1;
+
 fn default_muse_video_switch_scope() -> String {
   "same_group".to_string()
 }
@@ -779,6 +784,8 @@ pub struct AppSettings {
   pub prevent_sleep: bool,
   #[serde(default)] // no-ads fork: telemetry off by default
   pub telemetry_enabled: bool,
+  #[serde(default)]
+  pub telemetry_consent_version: u8,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -789,6 +796,8 @@ pub struct AppSettings {
   pub auto_approve: bool,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
+  #[serde(default = "default_true")]
+  pub shared_ip_warning_enabled: bool,
   #[serde(default = "default_max_warm_desktop_views")]
   pub max_warm_desktop_views: u8,
   #[serde(default = "default_idle_reclaim_mins")]
@@ -841,6 +850,8 @@ pub struct AppSettings {
   pub translation_muse_uuids: Vec<String>,
   #[serde(default)]
   pub muse_video_auto_switch_enabled: bool,
+  #[serde(default)]
+  pub muse_direct_include_history: bool,
   #[serde(default = "default_muse_video_switch_scope")]
   pub muse_video_switch_scope: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -859,11 +870,13 @@ impl Default for AppSettings {
       minimize_to_tray: true,
       prevent_sleep: false,
       telemetry_enabled: false, // no-ads fork
+      telemetry_consent_version: CURRENT_TELEMETRY_CONSENT_VERSION,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
       auto_approve: false,
       isolate_same_proxy_keep_alive: false,
+      shared_ip_warning_enabled: true,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
@@ -890,6 +903,7 @@ impl Default for AppSettings {
       translation_secondary_lang: default_translation_secondary_lang(),
       translation_muse_uuids: Vec::new(),
       muse_video_auto_switch_enabled: false,
+      muse_direct_include_history: false,
       muse_video_switch_scope: default_muse_video_switch_scope(),
       muse_video_switch_group: None,
       muse_video_cooldown_hours: default_muse_video_cooldown_hours(),
@@ -951,6 +965,8 @@ pub struct SubscriptionNode {
   pub outbound: serde_json::Value,
   #[serde(default = "default_sub_node_enabled")]
   pub enabled: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub dns_servers: Vec<String>,
 }
 
 fn default_proxy_pool_bypass_tun() -> bool {
@@ -980,6 +996,21 @@ pub struct ProxyPool {
   pub dynamic_rotating: bool,
   #[serde(default)]
   pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedPluginRef {
+  pub id: String,
+  pub version: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_url: Option<String>,
+  #[serde(default = "default_synced_plugin_enabled")]
+  pub enabled: bool,
+}
+
+fn default_synced_plugin_enabled() -> bool {
+  true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1085,6 +1116,20 @@ pub struct AccountRecord {
   pub active_cue_agent_uid: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub video_quota_cooldown_until_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub video_quota_cooldown_kind: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub video_quota_cooldown_reason: Option<String>,
+  #[serde(default, skip_serializing_if = "is_zero_u8")]
+  pub video_quota_streak: u8,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub video_completed_timestamps_ms: Vec<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub video_observed_daily_cap: Option<u16>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+  *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1100,6 +1145,7 @@ pub enum GroupReplyStatus {
   Queued,
   Sending,
   Streaming,
+  Reconciling,
   WaitingApproval,
   #[default]
   Done,
@@ -1961,8 +2007,21 @@ pub fn format_cue_role_uuid(account_uuid: &str, agent_uid: &str) -> String {
   format!("{}#{}", account_uuid.trim(), agent_uid.trim())
 }
 
+pub fn plugin_mode_from_key(key: &AccountKey) -> Option<&str> {
+  if !key.provider_id.is_plugin() {
+    return None;
+  }
+  let (_, mode_part) = key.uuid.split_once('#')?;
+  let clean = mode_part.trim();
+  if clean.is_empty() {
+    None
+  } else {
+    Some(clean)
+  }
+}
+
 pub fn base_account_key(key: &AccountKey) -> AccountKey {
-  if key.provider_id.is_cue() {
+  if key.provider_id.is_cue() || key.provider_id.is_plugin() {
     if let Some((base_uuid, _)) = parse_cue_role_uuid(&key.uuid) {
       return AccountKey {
         provider_id: key.provider_id.clone(),
@@ -2167,7 +2226,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         None if is_legacy => ProviderId::muse(),
         None => return Err("新版配置账号缺少 providerId".to_string()),
       };
-      if !provider_id.is_builtin() && !valid_custom_ids.contains(provider_id.as_str()) {
+      if !provider_id.is_builtin() && !provider_id.is_plugin() && !valid_custom_ids.contains(provider_id.as_str()) {
         dirty = true;
         continue;
       }
@@ -2241,7 +2300,10 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let lightweight_chat = if provider_id.is_dot() || provider_id.is_gemini() {
+      let lightweight_chat = if provider_id.is_dot()
+        || provider_id.is_gemini()
+        || crate::agent_backend::is_plugin_protocol_capable(&provider_id)
+      {
         true
       } else {
         item_obj
@@ -2345,6 +2407,43 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("video_quota_cooldown_until_ms"))
         .and_then(|v| v.as_u64())
         .filter(|&v| v > 0);
+      let video_quota_cooldown_kind = item_obj
+        .get("videoQuotaCooldownKind")
+        .or_else(|| item_obj.get("video_quota_cooldown_kind"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "daily" | "weekly" | "region"))
+        .map(ToString::to_string);
+      let video_quota_cooldown_reason = item_obj
+        .get("videoQuotaCooldownReason")
+        .or_else(|| item_obj.get("video_quota_cooldown_reason"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let video_quota_streak = item_obj
+        .get("videoQuotaStreak")
+        .or_else(|| item_obj.get("video_quota_streak"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v.min(u8::MAX as u64) as u8)
+        .unwrap_or(0);
+      let mut video_completed_timestamps_ms: Vec<u64> = item_obj
+        .get("videoCompletedTimestampsMs")
+        .or_else(|| item_obj.get("video_completed_timestamps_ms"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).filter(|&v| v > 0).collect())
+        .unwrap_or_default();
+      video_completed_timestamps_ms.sort_unstable();
+      if video_completed_timestamps_ms.len() > 256 {
+        let drop_n = video_completed_timestamps_ms.len() - 256;
+        video_completed_timestamps_ms.drain(0..drop_n);
+      }
+      let video_observed_daily_cap = item_obj
+        .get("videoObservedDailyCap")
+        .or_else(|| item_obj.get("video_observed_daily_cap"))
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0 && v <= u16::MAX as u64)
+        .map(|v| v as u16);
 
       accounts.push(AccountRecord {
         provider_id,
@@ -2374,6 +2473,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         cue_agents,
         active_cue_agent_uid,
         video_quota_cooldown_until_ms,
+        video_quota_cooldown_kind,
+        video_quota_cooldown_reason,
+        video_quota_streak,
+        video_completed_timestamps_ms,
+        video_observed_daily_cap,
       });
     }
   }
@@ -2441,6 +2545,17 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       let _ = telemetry_enabled;
       settings.telemetry_enabled = false;
     }
+    let raw_consent_ver = settings_obj
+      .get("telemetryConsentVersion")
+      .or_else(|| settings_obj.get("telemetry_consent_version"))
+      .and_then(|v| v.as_u64())
+      .map(|v| v.min(u8::MAX as u64) as u8)
+      .unwrap_or(0);
+    if raw_consent_ver < CURRENT_TELEMETRY_CONSENT_VERSION {
+      settings.telemetry_consent_version = CURRENT_TELEMETRY_CONSENT_VERSION;
+    } else {
+      settings.telemetry_consent_version = raw_consent_ver;
+    }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
       .or_else(|| settings_obj.get("global_shortcut"))
@@ -2461,6 +2576,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.isolate_same_proxy_keep_alive = isolate;
+    }
+    if let Some(shared_ip_warn) = settings_obj
+      .get("sharedIpWarningEnabled")
+      .or_else(|| settings_obj.get("shared_ip_warning_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.shared_ip_warning_enabled = shared_ip_warn;
     }
     if let Some(max_warm) = settings_obj
       .get("maxWarmDesktopViews")
@@ -2756,6 +2878,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_u64())
       {
         settings.webdav.last_remote_exported_at_ms = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastRemoteRevision")
+        .or_else(|| webdav_obj.get("last_remote_revision"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.last_remote_revision = v;
       }
       if let Some(v) = webdav_obj
         .get("lastSyncStatus")
@@ -3205,10 +3334,14 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             .get("task")
             .and_then(|value| serde_json::from_value::<Box<GroupReplyTask>>(value.clone()).ok());
           let status = match raw_status {
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
+            GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::Reconciling => {
               dirty = true;
               if let Some(task) = task.as_mut() {
-                task.submission_unconfirmed |= raw_status == GroupReplyStatus::Streaming;
+                task.submission_unconfirmed |=
+                  matches!(raw_status, GroupReplyStatus::Streaming | GroupReplyStatus::Reconciling);
                 error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
                 GroupReplyStatus::Error
               } else if content.trim().is_empty() {
@@ -3828,7 +3961,12 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
   let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
-  if crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store) {
+  let mut need_save = crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store);
+  if store.settings.telemetry_consent_version < CURRENT_TELEMETRY_CONSENT_VERSION {
+    store.settings.telemetry_consent_version = CURRENT_TELEMETRY_CONSENT_VERSION;
+    need_save = true;
+  }
+  if need_save {
     let _ = storage.save(&mut store, MessageWrites::Unchanged);
   }
   let conflicts = detect_conflicts(&store.accounts);
@@ -4424,6 +4562,19 @@ mod tests {
     );
     assert!(parse_cue_role_uuid(&format!("{base}#")).is_none());
 
+    let plugin_pid = super::ProviderId::parse("plugin.community.gemini_pro").unwrap();
+    let plugin_chat_key = super::AccountKey {
+      provider_id: plugin_pid.clone(),
+      uuid: base.to_string(),
+    };
+    let plugin_agent_key = super::AccountKey {
+      provider_id: plugin_pid.clone(),
+      uuid: format!("{base}#agent"),
+    };
+    assert_eq!(super::plugin_mode_from_key(&plugin_chat_key), None);
+    assert_eq!(super::plugin_mode_from_key(&plugin_agent_key), Some("agent"));
+    assert_eq!(super::base_account_key(&plugin_agent_key), plugin_chat_key);
+
     let val = json!({
       "version": STORE_VERSION,
       "accounts": [{
@@ -4779,5 +4930,49 @@ mod tests {
     let (store, _) = migrate_from_value(val).expect("migrate groupName");
     assert_eq!(store.accounts[0].group_name.as_deref(), Some("客户端 A"));
     assert_eq!(store.accounts[1].group_name, None);
+  }
+
+  #[test]
+  fn telemetry_defaults_on_and_respects_user_toggle() {
+    use super::{AppSettings, CURRENT_TELEMETRY_CONSENT_VERSION};
+    let defaults = AppSettings::default();
+    assert!(defaults.telemetry_enabled);
+    assert_eq!(defaults.telemetry_consent_version, CURRENT_TELEMETRY_CONSENT_VERSION);
+
+    let legacy_omitted = serde_json::json!({
+      "version": STORE_VERSION,
+      "settings": {}
+    });
+    let (migrated_omitted, _) = migrate_from_value(legacy_omitted).expect("migrate legacy omitted telemetry");
+    assert!(migrated_omitted.settings.telemetry_enabled);
+    assert_eq!(
+      migrated_omitted.settings.telemetry_consent_version,
+      CURRENT_TELEMETRY_CONSENT_VERSION
+    );
+
+    let legacy_on = serde_json::json!({
+      "version": STORE_VERSION,
+      "settings": { "telemetryEnabled": true }
+    });
+    let (migrated_legacy_on, _) = migrate_from_value(legacy_on).expect("migrate legacy telemetry on");
+    assert!(migrated_legacy_on.settings.telemetry_enabled);
+    assert_eq!(
+      migrated_legacy_on.settings.telemetry_consent_version,
+      CURRENT_TELEMETRY_CONSENT_VERSION
+    );
+
+    let explicitly_off = serde_json::json!({
+      "version": STORE_VERSION,
+      "settings": {
+        "telemetryEnabled": false,
+        "telemetryConsentVersion": CURRENT_TELEMETRY_CONSENT_VERSION
+      }
+    });
+    let (migrated_off, _) = migrate_from_value(explicitly_off).expect("migrate explicitly off telemetry");
+    assert!(!migrated_off.settings.telemetry_enabled);
+    assert_eq!(
+      migrated_off.settings.telemetry_consent_version,
+      CURRENT_TELEMETRY_CONSENT_VERSION
+    );
   }
 }
