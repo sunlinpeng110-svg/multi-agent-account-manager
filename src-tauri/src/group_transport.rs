@@ -347,11 +347,39 @@ fn infer_attachment_mime(att: &crate::protocol_client::DirectUploadAttachment) -
   }
 }
 
+const MAX_INLINE_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+fn load_attachment_bytes_and_b64(
+  att: &crate::protocol_client::DirectUploadAttachment,
+) -> Option<(Vec<u8>, String)> {
+  use base64::Engine as _;
+  let b64 = att.data_base64.trim();
+  if !b64.is_empty() {
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+      if bytes.len() <= MAX_INLINE_ATTACHMENT_BYTES {
+        return Some((bytes, b64.to_string()));
+      }
+    }
+    return None;
+  }
+  let lp = att
+    .local_path
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+  let meta = std::fs::metadata(lp).ok()?;
+  if !meta.is_file() || meta.len() as usize > MAX_INLINE_ATTACHMENT_BYTES {
+    return None;
+  }
+  let bytes = std::fs::read(lp).ok()?;
+  let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+  Some((bytes, encoded))
+}
+
 fn build_openai_user_content(
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
 ) -> Value {
-  use base64::Engine as _;
   let mut parts: Vec<Value> = Vec::new();
   if !user_prompt.trim().is_empty() {
     parts.push(serde_json::json!({
@@ -360,30 +388,50 @@ fn build_openai_user_content(
     }));
   }
   for att in attachments {
-    let mime = infer_attachment_mime(att);
-    let low_mime = mime.to_ascii_lowercase();
-    if low_mime.starts_with("image/") {
-      let b64_owned: String = if !att.data_base64.trim().is_empty() {
-        att.data_base64.trim().to_string()
-      } else if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match std::fs::metadata(lp) {
-          Ok(meta) if meta.is_file() && meta.len() <= 20 * 1024 * 1024 => {
-            std::fs::read(lp)
-              .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes))
-              .unwrap_or_default()
-          }
-          _ => String::new(),
-        }
-      } else {
-        String::new()
-      };
-      if !b64_owned.is_empty() {
-        parts.push(serde_json::json!({
-          "type": "image_url",
-          "image_url": { "url": format!("data:{mime};base64,{b64_owned}") }
-        }));
-      }
+    let loaded = load_attachment_bytes_and_b64(att);
+    let sniffed = loaded
+      .as_ref()
+      .and_then(|(bytes, _)| crate::doc_extract::sniff_mime_from_bytes(bytes));
+
+    if let (Some(img_mime), Some((_, b64))) = (
+      sniffed.filter(|m| {
+        matches!(
+          *m,
+          "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+      }),
+      loaded.as_ref(),
+    ) {
+      parts.push(serde_json::json!({
+        "type": "image_url",
+        "image_url": { "url": format!("data:{img_mime};base64,{b64}") }
+      }));
       continue;
+    }
+
+    if sniffed == Some("application/pdf") {
+      if let Some((_, b64)) = loaded.as_ref().filter(|(_, b)| !b.is_empty()) {
+        let pdf_name = if att.name.to_ascii_lowercase().ends_with(".pdf") {
+          att.name.clone()
+        } else {
+          format!("{}.pdf", att.name)
+        };
+        parts.push(serde_json::json!({
+          "type": "file",
+          "file": {
+            "filename": pdf_name,
+            "file_data": format!("data:application/pdf;base64,{b64}")
+          }
+        }));
+        continue;
+      }
+      if let Some(doc_text) = crate::doc_extract::extract_attachment_text(att) {
+        parts.push(serde_json::json!({
+          "type": "text",
+          "text": format!("[附件文档内容: {}]\n{}", att.name, doc_text)
+        }));
+        continue;
+      }
     }
 
     if let Some(doc_text) = crate::doc_extract::extract_attachment_text(att) {
@@ -394,35 +442,29 @@ fn build_openai_user_content(
       continue;
     }
 
-    let b64 = att.data_base64.trim();
-    if b64.is_empty() {
-      if let Some(lp) = att
-        .local_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-      {
-        parts.push(serde_json::json!({
-          "type": "text",
-          "text": format!("[附件路径: {} ({})]", att.name, lp)
-        }));
-      }
-      continue;
-    }
-    if low_mime == "application/pdf" || att.name.to_ascii_lowercase().ends_with(".pdf") {
-      parts.push(serde_json::json!({
-        "type": "text",
-        "text": format!("[附件文档: {}]\n（未能提取到可选中文本，可能为扫描图片版 PDF 或受密码保护）", att.name)
-      }));
+    let display_mime = sniffed
+      .map(str::to_string)
+      .unwrap_or_else(|| infer_attachment_mime(att));
+    let notice = if let Some(lp) = att
+      .local_path
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      format!(
+        "[附件: {} ({display_mime})，当前 API 不支持直接二进制内联，本地路径: {lp}]",
+        att.name
+      )
     } else {
-      parts.push(serde_json::json!({
-        "type": "file",
-        "file": {
-          "filename": att.name,
-          "file_data": format!("data:{mime};base64,{b64}")
-        }
-      }));
-    }
+      format!(
+        "[附件: {} ({display_mime})，当前 API 不支持直接二进制内联]",
+        att.name
+      )
+    };
+    parts.push(serde_json::json!({
+      "type": "text",
+      "text": notice
+    }));
   }
   if parts.len() == 1
     && !user_prompt.trim().is_empty()
@@ -441,6 +483,52 @@ pub async fn execute_openai_api_turn_with_attachments<F>(
   system_prompt: &str,
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_openai_api_turn_with_attachments_cancellable(
+    agent,
+    system_prompt,
+    user_prompt,
+    attachments,
+    None,
+    on_progress,
+  )
+  .await
+}
+
+pub async fn execute_openai_api_turn_with_attachments_cancellable<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  stop_rx: Option<tokio::sync::watch::Receiver<u64>>,
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_openai_api_turn_with_history_cancellable(
+    agent,
+    system_prompt,
+    &[],
+    user_prompt,
+    attachments,
+    stop_rx,
+    on_progress,
+  )
+  .await
+}
+
+pub async fn execute_openai_api_turn_with_history_cancellable<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  history_messages: &[(String, String)],
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  mut stop_rx: Option<tokio::sync::watch::Receiver<u64>>,
   mut on_progress: F,
 ) -> Result<String, String>
 where
@@ -451,7 +539,6 @@ where
     .http1_only()
     .tcp_nodelay(true)
     .connect_timeout(Duration::from_secs(15))
-    .timeout(Duration::from_secs(120))
     .build()
     .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
 
@@ -461,6 +548,15 @@ where
       "role": "system",
       "content": system_prompt.trim()
     }));
+  }
+  for (role, content) in history_messages {
+    let r = if role == "assistant" { "assistant" } else { "user" };
+    if !content.trim().is_empty() {
+      messages.push(serde_json::json!({
+        "role": r,
+        "content": content.trim()
+      }));
+    }
   }
   messages.push(serde_json::json!({
     "role": "user",
@@ -485,23 +581,56 @@ where
     req
   };
 
-  let mut resp = match build_req(&client).send().await {
-    Ok(r) => r,
-    Err(first_err) if crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err) => {
+  let send_with_stop = |cli: &reqwest::Client| {
+    build_req(cli)
+  };
+  async fn await_send_with_stop(
+    req: reqwest::RequestBuilder,
+    stop_rx: &mut Option<tokio::sync::watch::Receiver<u64>>,
+  ) -> Result<Result<reqwest::Response, reqwest::Error>, String> {
+    let fut = tokio::time::timeout(Duration::from_secs(90), req.send());
+    if let Some(rx) = stop_rx.as_mut() {
+      tokio::select! {
+        _ = rx.changed() => Err("STOPPED".to_string()),
+        res = fut => match res {
+          Ok(inner) => Ok(inner),
+          Err(_) => Err("请求模型 API 首字节超时（90 秒）".to_string()),
+        }
+      }
+    } else {
+      match fut.await {
+        Ok(inner) => Ok(inner),
+        Err(_) => Err("请求模型 API 首字节超时（90 秒）".to_string()),
+      }
+    }
+  }
+
+  let first_send = await_send_with_stop(send_with_stop(&client), &mut stop_rx).await;
+  let mut resp = match first_send {
+    Ok(Ok(r)) => r,
+    Err(e) if e == "STOPPED" => return Err("已手动停止接力".to_string()),
+    Err(e) => return Err(e),
+    Ok(Err(first_err)) if crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err) => {
       let fresh_cli = crate::platform::new_reqwest_client_builder_with_alpn(true)
         .http1_only()
         .tcp_nodelay(true)
         .pool_max_idle_per_host(0)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| format!("初始化 HTTP/1.1 API 客户端失败: {e}"))?;
-      build_req(&fresh_cli)
-        .send()
-        .await
-        .map_err(|e| format!("请求模型 API 失败: {}", crate::protocol_client::format_reqwest_error(&e)))?
+      match await_send_with_stop(send_with_stop(&fresh_cli), &mut stop_rx).await {
+        Ok(Ok(r)) => r,
+        Err(e) if e == "STOPPED" => return Err("已手动停止接力".to_string()),
+        Err(e) => return Err(e),
+        Ok(Err(e)) => {
+          return Err(format!(
+            "请求模型 API 失败: {}",
+            crate::protocol_client::format_reqwest_error(&e)
+          ));
+        }
+      }
     }
-    Err(e) => {
+    Ok(Err(e)) => {
       return Err(format!(
         "请求模型 API 失败: {}",
         crate::protocol_client::format_reqwest_error(&e)
@@ -511,7 +640,20 @@ where
 
   let status = resp.status();
   if !status.is_success() {
-    let raw_err = resp.text().await.unwrap_or_default();
+    let raw_err = if let Some(ref mut rx) = stop_rx {
+      tokio::select! {
+        _ = rx.changed() => return Err("已手动停止接力".to_string()),
+        res = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+          res.ok().and_then(Result::ok).unwrap_or_default()
+        }
+      }
+    } else {
+      tokio::time::timeout(Duration::from_secs(30), resp.text())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+    };
     let msg = serde_json::from_str::<Value>(&raw_err)
       .ok()
       .and_then(|v| {
@@ -532,10 +674,21 @@ where
     .to_ascii_lowercase();
 
   if !content_type.contains("text/event-stream") && content_type.contains("json") {
-    let raw_json = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取模型响应失败: {e}"))?;
+    let raw_json = if let Some(ref mut rx) = stop_rx {
+      tokio::select! {
+        _ = rx.changed() => return Err("已手动停止接力".to_string()),
+        res = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+          res
+            .map_err(|_| "读取模型响应超时".to_string())?
+            .map_err(|e| format!("读取模型响应失败: {e}"))?
+        }
+      }
+    } else {
+      tokio::time::timeout(Duration::from_secs(30), resp.text())
+        .await
+        .map_err(|_| "读取模型响应超时".to_string())?
+        .map_err(|e| format!("读取模型响应失败: {e}"))?
+    };
     let parsed: Value =
       serde_json::from_str(&raw_json).map_err(|e| format!("解析模型 JSON 失败: {e}"))?;
     let reply = parsed
@@ -557,11 +710,21 @@ where
     .checked_sub(Duration::from_secs(1))
     .unwrap_or_else(Instant::now);
 
-  while let Some(chunk) = resp
-    .chunk()
-    .await
-    .map_err(|e| format!("流式读取 API 响应中断: {e}"))?
-  {
+  loop {
+    let next_chunk = if let Some(rx) = stop_rx.as_mut() {
+      tokio::select! {
+        _ = rx.changed() => return Err("已手动停止接力".to_string()),
+        res = tokio::time::timeout(Duration::from_secs(60), resp.chunk()) => res,
+      }
+    } else {
+      tokio::time::timeout(Duration::from_secs(60), resp.chunk()).await
+    };
+    let chunk = match next_chunk {
+      Ok(Ok(Some(c))) => c,
+      Ok(Ok(None)) => break,
+      Ok(Err(e)) => return Err(format!("流式读取 API 响应中断: {e}")),
+      Err(_) => return Err("流式读取 API 响应空闲超时（60 秒无新输出）".to_string()),
+    };
     if raw_fallback.len() < 16384 {
       let take = (16384 - raw_fallback.len()).min(chunk.len());
       raw_fallback.extend_from_slice(&chunk[..take]);
@@ -1391,6 +1554,19 @@ enum CliStreamEvent {
 pub async fn execute_local_cli_turn<F>(
   agent: &ExternalAgentRecord,
   full_prompt: &str,
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_local_cli_turn_cancellable(agent, full_prompt, None, on_progress).await
+}
+
+#[cfg(desktop)]
+pub async fn execute_local_cli_turn_cancellable<F>(
+  agent: &ExternalAgentRecord,
+  full_prompt: &str,
+  mut stop_rx: Option<tokio::sync::watch::Receiver<u64>>,
   mut on_progress: F,
 ) -> Result<String, String>
 where
@@ -1514,15 +1690,28 @@ where
   let mut last_emit = Instant::now()
     .checked_sub(Duration::from_secs(1))
     .unwrap_or_else(Instant::now);
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+  let max_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+  let idle_limit = Duration::from_secs(90);
 
   loop {
-    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let remain = max_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remain.is_zero() {
       let _ = kill_tx.send(());
-      return Err("本地 CLI 执行超时（120 秒）".to_string());
+      return Err("本地 CLI 执行超时（10 分钟总上限）".to_string());
     }
-    match tokio::time::timeout(remain, rx.recv()).await {
+    let wait_dur = remain.min(idle_limit);
+    let evt = if let Some(srx) = stop_rx.as_mut() {
+      tokio::select! {
+        _ = srx.changed() => {
+          let _ = kill_tx.send(());
+          return Err("已手动停止接力".to_string());
+        }
+        res = tokio::time::timeout(wait_dur, rx.recv()) => res,
+      }
+    } else {
+      tokio::time::timeout(wait_dur, rx.recv()).await
+    };
+    match evt {
       Ok(Some(CliStreamEvent::Stdout(chunk))) => {
         stdout_acc.push_str(&chunk);
         if last_emit.elapsed() >= Duration::from_millis(180) && !stdout_acc.trim().is_empty() {
@@ -1541,7 +1730,7 @@ where
       Ok(None) => break,
       Err(_) => {
         let _ = kill_tx.send(());
-        return Err("本地 CLI 执行超时（120 秒）".to_string());
+        return Err("本地 CLI 执行空闲超时（90 秒无输出）".to_string());
       }
     }
   }
@@ -1720,5 +1909,74 @@ mod tests {
     );
     assert!(messages[3]["content"].is_array());
     assert!(messages[4]["content"].is_array());
+  }
+
+  #[test]
+  fn build_openai_user_content_routes_attachments_by_sniffed_bytes() {
+    use base64::Engine as _;
+    let mk = |name: &str, mime: &str, bytes: &[u8]| crate::protocol_client::DirectUploadAttachment {
+      name: name.to_string(),
+      mime_type: mime.to_string(),
+      data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+      size: bytes.len(),
+      local_path: None,
+      extracted_text: None,
+    };
+
+    let pdf_out = super::build_openai_user_content(
+      "汇总",
+      &[mk("blob", "application/octet-stream", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")],
+    );
+    assert_eq!(pdf_out[1]["type"].as_str(), Some("file"));
+    assert_eq!(pdf_out[1]["file"]["filename"].as_str(), Some("blob.pdf"));
+    assert!(pdf_out[1]["file"]["file_data"]
+      .as_str()
+      .unwrap()
+      .starts_with("data:application/pdf;base64,"));
+
+    let png_out = super::build_openai_user_content(
+      "看图",
+      &[mk("img_blob", "application/octet-stream", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")],
+    );
+    assert_eq!(png_out[1]["type"].as_str(), Some("image_url"));
+    assert!(png_out[1]["image_url"]["url"]
+      .as_str()
+      .unwrap()
+      .starts_with("data:image/png;base64,"));
+
+    let md_out = super::build_openai_user_content(
+      "阅读",
+      &[mk("notes_blob", "application/octet-stream", "# 计划\n完成修复".as_bytes())],
+    );
+    assert_eq!(md_out[1]["type"].as_str(), Some("text"));
+    assert!(md_out[1]["text"].as_str().unwrap().contains("完成修复"));
+
+    let fake_pdf_out = super::build_openai_user_content(
+      "阅读",
+      &[mk("fake.pdf", "application/pdf", "# 其实是Markdown".as_bytes())],
+    );
+    assert_eq!(fake_pdf_out[1]["type"].as_str(), Some("text"));
+    assert!(fake_pdf_out[1]["text"].as_str().unwrap().contains("其实是Markdown"));
+
+    let mp3_out = super::build_openai_user_content(
+      "检查",
+      &[mk("clip.mp3", "application/octet-stream", b"ID3\x03\x00\x00\x00\x00\x00\x00")],
+    );
+    assert_eq!(mp3_out[1]["type"].as_str(), Some("text"));
+    assert!(mp3_out[1]["text"].as_str().unwrap().contains("audio/mpeg"));
+
+    let bin_out = super::build_openai_user_content(
+      "检查",
+      &[mk("data.bin", "application/octet-stream", &[0x00, 0x01, 0x02, 0xFF])],
+    );
+    assert_eq!(bin_out[1]["type"].as_str(), Some("text"));
+    assert!(bin_out[1]["text"].as_str().unwrap().contains("application/octet-stream"));
+
+    let svg_out = super::build_openai_user_content(
+      "检查",
+      &[mk("icon.svg", "image/svg+xml", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")],
+    );
+    assert_eq!(svg_out[1]["type"].as_str(), Some("text"));
+    assert!(svg_out[1]["text"].as_str().unwrap().contains("<svg"));
   }
 }

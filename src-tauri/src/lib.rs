@@ -1,3 +1,4 @@
+mod agent_backend;
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
@@ -641,6 +642,23 @@ async fn clear_direct_chat(
     return Err("仅账号管理页可以开启新对话".to_string());
   }
   mgr.clear_direct_chat(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn switch_plugin_direct_mode_topic(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  mode: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换对话模式".to_string());
+  }
+  mgr
+    .switch_plugin_direct_mode_topic(&app, &provider_id, &uuid, &mode)
+    .await
 }
 
 #[tauri::command]
@@ -1370,6 +1388,15 @@ async fn set_desktop_drawer_open(
 }
 
 #[tauri::command]
+async fn set_desktop_resizing(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  active: bool,
+) -> Result<(), String> {
+  mgr.set_desktop_resizing(&app, active).await
+}
+
+#[tauri::command]
 async fn set_desktop_left_pane_width(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1416,17 +1443,13 @@ async fn set_app_language(
   if webview.label() != "manager" {
     return Err("Only the account manager can change the app language".to_string());
   }
-  let english = match language.as_str() {
-    "en" => true,
-    "zh-CN" => false,
-    _ => return Err("Unsupported app language".to_string()),
-  };
+  let english = !welfare::is_chinese_locale_tag(&language);
   app.state::<Arc<SessionManager>>().set_ui_language(english);
 
   #[cfg(desktop)]
   {
     let (toggle, quit, tooltip) = if english {
-      ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
+      ("Show / Hide Window", "Quit Diehao", "Diehao · AI Account Manager")
     } else {
       ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
     };
@@ -1505,6 +1528,33 @@ async fn test_account_proxy(
       proxy_via_relay,
       proxy_relay_url.as_deref(),
       proxy_skip_system_proxy,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn check_ip_purity(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  ip: Option<String>,
+  provider_id: Option<String>,
+  account_uuid: Option<String>,
+  proxy_pool_id: Option<String>,
+  proxy_pool_node_id: Option<String>,
+) -> Result<crate::platform::IpPurityReport, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检测 IP 纯净度".to_string());
+  }
+  mgr
+    .check_ip_purity(
+      &app,
+      ip.as_deref(),
+      provider_id.as_deref(),
+      account_uuid.as_deref(),
+      proxy_pool_id.as_deref(),
+      proxy_pool_node_id.as_deref(),
     )
     .await
 }
@@ -1774,6 +1824,7 @@ async fn update_app_settings(
   global_shortcut: String,
   auto_approve: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
+  shared_ip_warning_enabled: Option<bool>,
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
   silent_sync_interval_mins: Option<u16>,
@@ -1793,6 +1844,7 @@ async fn update_app_settings(
   translation_secondary_lang: Option<String>,
   translation_muse_uuids: Option<Vec<String>>,
   muse_video_auto_switch_enabled: Option<bool>,
+  muse_direct_include_history: Option<bool>,
   muse_video_switch_scope: Option<String>,
   muse_video_switch_group: Option<String>,
   muse_video_cooldown_hours: Option<u16>,
@@ -1810,6 +1862,7 @@ async fn update_app_settings(
       &global_shortcut,
       auto_approve,
       isolate_same_proxy_keep_alive,
+      shared_ip_warning_enabled,
       max_warm_desktop_views,
       idle_reclaim_mins,
       silent_sync_interval_mins,
@@ -1829,6 +1882,7 @@ async fn update_app_settings(
       translation_secondary_lang,
       translation_muse_uuids,
       muse_video_auto_switch_enabled,
+      muse_direct_include_history,
       muse_video_switch_scope,
       muse_video_switch_group,
       muse_video_cooldown_hours,
@@ -2735,6 +2789,46 @@ async fn pull_cloud_sync(
 }
 
 #[tauri::command]
+async fn get_peer_account_statuses(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<crate::session_manager::PeerDeviceAccountReport>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看多端账号状态".to_string());
+  }
+  Ok(mgr.get_peer_account_statuses())
+}
+
+#[tauri::command]
+async fn request_peer_account_statuses(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<crate::session_manager::PeerDeviceAccountReport>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以刷新多端账号状态".to_string());
+  }
+  mgr.request_peer_account_statuses(&app).await
+}
+
+#[tauri::command]
+async fn force_sync_selected_accounts(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  account_keys: Vec<String>,
+  direction: String,
+  target_device_id: Option<String>,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以执行强制同步".to_string());
+  }
+  mgr
+    .force_sync_selected_accounts(&app, account_keys, direction, target_device_id)
+    .await
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn self_hosted_sync_auth(
   app: AppHandle,
@@ -3437,6 +3531,62 @@ async fn sync_group_message_reply(
 }
 
 #[tauri::command]
+async fn delete_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除群聊消息".to_string());
+  }
+  mgr.delete_group_message(&app, group_id, msg_id).await
+}
+
+#[tauri::command]
+async fn edit_and_resend_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+  new_content: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以编辑重发群聊消息".to_string());
+  }
+  mgr.edit_and_resend_group_message(&app, group_id, msg_id, new_content).await
+}
+
+#[tauri::command]
+async fn search_group_messages(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  query: String,
+  limit: Option<usize>,
+) -> Result<Vec<crate::storage::GroupChatMessage>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可执行该操作".to_string());
+  }
+  mgr.search_group_messages(group_id, query, limit).await
+}
+
+#[tauri::command]
+async fn reconcile_group_unconfirmed_messages(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: Option<String>,
+) -> Result<usize, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可执行该操作".to_string());
+  }
+  mgr.reconcile_group_unconfirmed_messages(&app, group_id).await
+}
+
+#[tauri::command]
 async fn clear_group_messages(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -4105,9 +4255,14 @@ pub fn run() {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-        let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+        let (toggle_label, quit_label, tooltip_label) = if session_mgr.is_ui_english() {
+          ("Show / Hide Window", "Quit Diehao", "Diehao · AI Account Manager")
+        } else {
+          ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
+        };
+        let toggle_item = MenuItem::with_id(app, "tray_toggle", toggle_label, true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", quit_label, true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -4117,7 +4272,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 · AI 助手账号切换器")
+          .tooltip(tooltip_label)
           .show_menu_on_left_click(false)
           .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
@@ -4145,6 +4300,8 @@ pub fn run() {
           toggle: toggle_item,
           quit: quit_item,
         });
+        #[cfg(target_os = "macos")]
+        platform::disable_macos_app_nap();
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
         let saved_win_state = load_desktop_window_state(&win_state_path);
@@ -4459,6 +4616,9 @@ pub fn run() {
               let mgr_inner = Arc::clone(&mgr_for_resize);
               tauri::async_runtime::spawn(async move {
                 mgr_inner.recompute_desktop_bounds(&app_inner).await;
+                if crate::singbox_sidecar::has_bypass_route_changed() {
+                  let _ = mgr_inner.sync_singbox_runtime(&app_inner).await;
+                }
                 mgr_inner.trigger_silent_sync(&app_inner, false).await;
                 mgr_inner.trigger_cloud_pull_on_resume(&app_inner, 60_000);
               });
@@ -4544,6 +4704,19 @@ pub fn run() {
         });
       }
       session_mgr.start_observability_loop();
+      #[cfg(desktop)]
+      {
+        let app_for_route = app.handle().clone();
+        let mgr_for_route = Arc::clone(&session_mgr);
+        tauri::async_runtime::spawn(async move {
+          loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if crate::singbox_sidecar::has_bypass_route_changed() {
+              let _ = mgr_for_route.sync_singbox_runtime(&app_for_route).await;
+            }
+          }
+        });
+      }
       tauri::async_runtime::spawn(async move {
         mgr_for_boot.run_startup_tasks(&app_for_boot).await;
       });
@@ -4557,6 +4730,7 @@ pub fn run() {
       add_account,
       rename_account,
       test_account_proxy,
+      check_ip_purity,
       update_relay_proxy_settings,
       fetch_subscription_nodes,
       save_proxy_pool,
@@ -4598,6 +4772,7 @@ pub fn run() {
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
+      switch_plugin_direct_mode_topic,
       cancel_direct_message,
       retry_direct_message,
       export_chat_markdown,
@@ -4622,6 +4797,7 @@ pub fn run() {
       open_muse_network_url,
       set_ui_zoom,
       set_desktop_drawer_open,
+      set_desktop_resizing,
       set_desktop_left_pane_width,
       set_app_theme,
       set_app_language,
@@ -4662,6 +4838,10 @@ pub fn run() {
       stage_dropped_attachment_chunk,
       apply_studio_workflow_from_chat,
       sync_group_message_reply,
+      delete_group_message,
+      edit_and_resend_group_message,
+      search_group_messages,
+      reconcile_group_unconfirmed_messages,
       clear_group_messages,
       start_group_new_topic,
       update_group_knowledge,
@@ -4720,6 +4900,9 @@ pub fn run() {
       push_cloud_sync,
       pull_cloud_sync,
       self_hosted_sync_auth,
+      get_peer_account_statuses,
+      request_peer_account_statuses,
+      force_sync_selected_accounts,
       self_hosted_sync_list_devices,
       self_hosted_sync_revoke_device,
       self_hosted_sync_logout,

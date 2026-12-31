@@ -9,6 +9,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -68,14 +72,14 @@ internal object AccountSessionLanguage {
     private const val PREF_ENGLISH_KEY = "ui_english"
 
     @Volatile
-    var english = Locale.getDefault().language != "zh"
+    var english = !Locale.getDefault().language.equals("zh", ignoreCase = true)
 
     fun init(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         english = if (prefs.contains(PREF_ENGLISH_KEY)) {
             prefs.getBoolean(PREF_ENGLISH_KEY, english)
         } else {
-            Locale.getDefault().language != "zh"
+            !Locale.getDefault().language.equals("zh", ignoreCase = true)
         }
     }
 
@@ -302,6 +306,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var backCallbackInstalled: Boolean = false
+    private var bypassCallbackRegistered: Boolean = false
+    @Volatile
+    private var lastBypassNetworkHandle: String = "0"
+    @Volatile
+    private var lastBypassVpnActive: Boolean = false
 
     @Volatile
     private var lastImeVisible: Boolean? = null
@@ -461,6 +470,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
+        registerBypassNetworkCallback(activity.applicationContext)
         activity.runOnUiThread {
             if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1501,6 +1511,123 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 )
             }
         }
+    }
+
+    private fun resolvePhysicalBypassNetwork(context: Context): JSObject {
+        val result = JSObject().apply {
+            put("vpnActive", false)
+            put("networkHandle", "0")
+            put("interfaceName", "")
+        }
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return result
+        var vpnActive = false
+        var bestNetwork: Network? = null
+        var bestScore = -1
+        var bestIface = ""
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val active = runCatching { cm.activeNetwork }.getOrNull()
+            val activeCaps = active?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+            if (active != null && activeCaps != null) {
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnActive = true
+                } else if (activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) {
+                    bestNetwork = active
+                    bestScore = 1000
+                    bestIface = runCatching { cm.getLinkProperties(active)?.interfaceName.orEmpty() }.getOrDefault("")
+                }
+            }
+        }
+        val networks = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+        for (net in networks) {
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                vpnActive = true
+                continue
+            }
+            if (bestNetwork != null && bestScore >= 1000) {
+                continue
+            }
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            ) {
+                continue
+            }
+            val validatedBonus = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 100 else 0
+            val transportScore = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 30
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 25
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 15
+                else -> 5
+            }
+            val score = validatedBonus + transportScore
+            if (score > bestScore) {
+                bestScore = score
+                bestNetwork = net
+                bestIface = runCatching { cm.getLinkProperties(net)?.interfaceName.orEmpty() }.getOrDefault("")
+            }
+        }
+        val handleStr = if (bestNetwork != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            java.lang.Long.toUnsignedString(bestNetwork.networkHandle)
+        } else {
+            "0"
+        }
+        result.put("vpnActive", vpnActive)
+        result.put("networkHandle", handleStr)
+        result.put("interfaceName", bestIface)
+        return result
+    }
+
+    private fun registerBypassNetworkCallback(context: Context) {
+        if (bypassCallbackRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        bypassCallbackRegistered = true
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val notifyUpdate = {
+            runCatching {
+                val info = resolvePhysicalBypassNetwork(context)
+                val nextHandle = info.getString("networkHandle") ?: "0"
+                val vpnActive = info.getBoolean("vpnActive", false)
+                if (nextHandle != lastBypassNetworkHandle || vpnActive != lastBypassVpnActive) {
+                    lastBypassNetworkHandle = nextHandle
+                    lastBypassVpnActive = vpnActive
+                    AccountSessionCoordinator.emitBypassNetworkChanged(nextHandle, vpnActive)
+                }
+            }
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { notifyUpdate() }
+            override fun onLost(network: Network) { notifyUpdate() }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { notifyUpdate() }
+        }
+        runCatching { cm.registerNetworkCallback(req, callback) }
+        val vpnReq = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(vpnReq, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { notifyUpdate() }
+                override fun onLost(network: Network) { notifyUpdate() }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { notifyUpdate() }
+            })
+        }
+    }
+
+    @Command
+    fun getBypassNetwork(invoke: Invoke) {
+        runCatching {
+            val info = resolvePhysicalBypassNetwork(activity.applicationContext)
+            lastBypassNetworkHandle = info.getString("networkHandle") ?: "0"
+            lastBypassVpnActive = info.getBoolean("vpnActive", false)
+            info
+        }.onSuccess { invoke.resolve(it) }
+            .onFailure { invoke.reject(it.message ?: "getBypassNetwork failed") }
     }
 
     @Command
