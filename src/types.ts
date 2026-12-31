@@ -7,6 +7,38 @@ export interface AccountKey {
   uuid: string;
 }
 
+export type PluginBrowser = "both" | "webview" | "fingerprint";
+
+export interface PluginSettingOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export interface PluginSettingField {
+  key: string;
+  label: string;
+  type: "text" | "secret" | "select" | "boolean" | "number" | string;
+  description?: string;
+  placeholder?: string;
+  defaultValue?: string | null;
+  required?: boolean;
+  options?: PluginSettingOption[];
+}
+
+export interface PluginUiConfig {
+  iconFullBleed?: boolean | null;
+  iconMonoDark?: boolean;
+  accentColor?: string | null;
+  pinToSidebar?: boolean;
+}
+
+export interface PluginAccountSettingsSnapshot {
+  values: Record<string, string>;
+  secretConfigured: string[];
+  dynamicOptions?: Record<string, PluginSettingOption[]>;
+}
+
 export interface ProviderInfo {
   id: ProviderId;
   name: string;
@@ -18,6 +50,20 @@ export interface ProviderInfo {
   callbackOrigins: string[];
   verifiedMethods: string[];
   isCustom?: boolean;
+  isPlugin?: boolean;
+  pluginMode?: string | null;
+  pluginAuthType?: string | null;
+  pluginBrowser?: PluginBrowser | null;
+  loginUrl?: string | null;
+  prefersFingerprintBrowser?: boolean;
+  requireFingerprintBrowser?: boolean;
+  iconDataUrl?: string | null;
+  iconDarkDataUrl?: string | null;
+  iconFullBleed?: boolean | null;
+  iconMonoDark?: boolean;
+  accentColor?: string | null;
+  pinToSidebar?: boolean;
+  pluginSettingsSchema?: PluginSettingField[];
 }
 
 export type CloudSyncProvider =
@@ -326,9 +372,11 @@ export interface AppSettings {
   minimizeToTray: boolean;
   preventSleep?: boolean;
   telemetryEnabled?: boolean;
+  telemetryConsentVersion?: number;
   globalShortcut: string;
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
+  sharedIpWarningEnabled?: boolean;
   maxWarmDesktopViews?: number;
   idleReclaimMins?: number;
   silentSyncIntervalMins: number;
@@ -357,6 +405,7 @@ export interface AppSettings {
   translationSecondaryLang?: string;
   translationMuseUuids?: string[];
   museVideoAutoSwitchEnabled?: boolean;
+  museDirectIncludeHistory?: boolean;
   museVideoSwitchScope?: "same_group" | "specific_group" | "all";
   museVideoSwitchGroup?: string | null;
   museVideoCooldownHours?: number;
@@ -387,6 +436,43 @@ export interface AiReplyNotificationPayload {
   windowFocused?: boolean;
 }
 
+export interface IpPurityReport {
+  ip: string;
+  score: number;
+  level: "excellent" | "good" | "medium" | "high_risk" | string;
+  ipType: "residential" | "mobile" | "business" | "datacenter" | "unknown" | string;
+  isNative?: boolean | null;
+  isProxy: boolean;
+  isVpn: boolean;
+  isTor: boolean;
+  isDatacenter: boolean;
+  isMobile: boolean;
+  fraudScore?: number | null;
+  asn?: string | null;
+  org?: string | null;
+  isp?: string | null;
+  countryCode?: string | null;
+  location?: string | null;
+  sources: string[];
+}
+
+export type TunBypassStatus =
+  | "no_tun"
+  | "bypassed"
+  | "tun_not_bypassed"
+  | "bypass_fallback"
+  | "unsupported";
+
+export interface NetworkDiag {
+  detectedTunIface?: string;
+  physicalIface?: string;
+  tunBypassStatus: TunBypassStatus | string;
+  systemProxyUrl?: string;
+  dnsMode?: string;
+  nodeEndpoint?: string;
+  warnings?: string[];
+}
+
 export interface ProxyTestResult {
   ok: boolean;
   latencyMs: number;
@@ -396,7 +482,14 @@ export interface ProxyTestResult {
   message: string;
   exitIp?: string;
   exitLocation?: string;
+  exitPurity?: IpPurityReport | null;
   routeLabel?: string;
+  relayLabel?: string;
+  relayIp?: string;
+  relayLocation?: string;
+  landingLabel?: string;
+  networkDiag?: NetworkDiag | null;
+  testRunId?: string;
 }
 
 export interface QuotaDetail {
@@ -418,6 +511,7 @@ export interface SubscriptionNode {
   port: number;
   outbound: unknown;
   enabled: boolean;
+  dnsServers?: string[];
 }
 
 export interface ProxyPool {
@@ -471,6 +565,11 @@ export interface AccountRecord {
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
   videoQuotaCooldownUntilMs?: number | null;
+  videoQuotaCooldownKind?: "daily" | "weekly" | "region" | string | null;
+  videoQuotaCooldownReason?: string | null;
+  videoQuotaStreak?: number;
+  videoCompletedTimestampsMs?: number[];
+  videoObservedDailyCap?: number | null;
 }
 
 export interface ConflictItem {
@@ -482,6 +581,7 @@ export type GroupReplyStatus =
   | "queued"
   | "sending"
   | "streaming"
+  | "reconciling"
   | "waiting_approval"
   | "done"
   | "needs_auth"
@@ -855,6 +955,7 @@ export interface ManagerSnapshot {
 }
 
 export interface UpdateCheckResult {
+  edition?: "official" | "community" | string;
   currentVersion: string;
   latestVersion: string;
   hasUpdate: boolean;
@@ -950,7 +1051,7 @@ export interface SponsorsPayload {
   bannerDismissible?: boolean;
   sidebarLayout?: "carousel" | "dual" | string;
   carouselIntervalSec?: number;
-  carouselOrder?: "weight" | "manual" | string;
+  carouselOrder?: "weight" | "manual" | "pinned_random" | "random" | string;
   entryText: string;
   entryBadge: string;
   title: string;
@@ -1057,12 +1158,24 @@ export interface LotteryPublicWinner {
   prizeKind: string;
 }
 
+export interface LotteryRoundEntry {
+  round: LotteryRound;
+  previewMode?: boolean;
+  needEmailBind: boolean;
+  joined: boolean;
+  eligible: boolean;
+  ineligibleReason: string;
+  myWin: LotteryWinItem | null;
+  winners: LotteryPublicWinner[];
+}
+
 export interface LotteryCurrentPayload {
   loggedIn: boolean;
   previewMode?: boolean;
   needEmailBind: boolean;
   unclaimedCount?: number;
   round: LotteryRound | null;
+  rounds?: LotteryRoundEntry[];
   joined: boolean;
   eligible: boolean;
   ineligibleReason: string;
