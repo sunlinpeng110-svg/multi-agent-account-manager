@@ -631,6 +631,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   // Updates are installed manually from our own fork builds.
   let current_version = app.package_info().version.to_string();
   return Ok(UpdateCheckResult {
+    edition: edition.to_string(),
     current_version: current_version.clone(),
     latest_version: current_version,
     has_update: false,
